@@ -1193,6 +1193,10 @@ function matchExactKoreanAccountName(contextualLabel, tag = '', stmtType = '', r
           : '이연법인세부채'
         : '이연법인세비용(혜택)'],
     [/^common stock$/i, '보통주자본금'],
+    [/^class\s+([a-z0-9]+)\s+common\s+stock$/i, (_, cls) => `보통주자본금(Class ${cls.toUpperCase()})`],
+    [/^common\s+stock(?:\s*[-–—,]\s*|\s+)class\s+([a-z0-9]+)$/i, (_, cls) => `보통주자본금(Class ${cls.toUpperCase()})`],
+    [/^stock\s+employee\s+compensation\s+trust(?:\s*\(sect\))?$/i, '임직원보상신탁주식'],
+    [/^supplemental\s+retirement\s+plan\s*(?:\(serp\)\s*)?trust$/i, '임직원퇴직신탁주식'],
     [/^preferred stock$/i, '우선주자본금'],
     [/^additional paid-?in capital$/i, '자본잉여금(보통주)'],
     [/^common stock and additional paid-?in capital$/i, '보통주자본금및자본잉여금'],
@@ -1328,7 +1332,9 @@ function matchExactKoreanAccountName(contextualLabel, tag = '', stmtType = '', r
   ];
 
   for (const [regex, kor] of exactRules) {
-    if (regex.test(raw)) return kor;
+    if (regex.test(raw)) {
+      return typeof kor === 'function' ? raw.replace(regex, kor) : kor;
+    }
   }
 
   return null;
@@ -3122,6 +3128,7 @@ async function fetchSingle10KRStatements(cikUnpadded, accessionNumber, factsObj,
       let currentBsAbstract = '';
       const postLseDimRows = [];
       const postLseMezzRows = [];
+      const postLseEquityRows = [];
       const postLseExtraLiabRows = [];
       let pendingSkippedAccumDepr = null;
       const postIsLegalEntityNonOpRows = [];
@@ -3674,6 +3681,44 @@ async function fetchSingle10KRStatements(cikUnpadded, accessionNumber, factsObj,
             postLseMezzRows.push(parsedRowObj);
           } else if (
             stmtType === 'BS' &&
+            !hasSegmentBS &&
+            !isMultiSegmentTable &&
+            rowType === 'USD' &&
+            !isTotalRow &&
+            (nonSegAxis === 'StatementClassOfStockAxis' ||
+              nonSegAxisName === 'StatementEquityComponentsAxis') &&
+            /^(?:CommonStockValue|PreferredStockValue|AdditionalPaidInCapital|AdditionalPaidInCapitalCommonStock|CommonStockIssuedEmployeeStockTrust|CommonStockSharesHeldInEmployeeTrust|TreasuryStockValue|TreasuryStockCommonValue|RetainedEarningsAccumulatedDeficit|AccumulatedOtherComprehensiveIncomeLossNetOfTax)$/i.test(
+              tag || ''
+            )
+          ) {
+            const cleanMember = String(nonSegMember || '')
+              .replace(/\s+/g, ' ')
+              .trim();
+            if (cleanMember) {
+              const isClassStockAxis = nonSegAxis === 'StatementClassOfStockAxis';
+              let eqLabel = cleanLabel;
+              if (
+                isClassStockAxis &&
+                (tag === 'CommonStockValue' || tag === 'PreferredStockValue')
+              ) {
+                eqLabel = /\b(?:common|preferred|stock)\b/i.test(cleanMember)
+                  ? cleanMember
+                  : `${cleanMember} - ${cleanLabel}`;
+              } else {
+                const strippedMember = cleanMember.replace(/\s*\([^)]*\)/g, '').trim();
+                if (!strippedMember || !eqLabel.toLowerCase().includes(strippedMember.toLowerCase())) {
+                  eqLabel = cleanMember;
+                }
+              }
+              parsedRowObj.companyLabel = eqLabel;
+              parsedRowObj.contextualLabel = eqLabel;
+              parsedRowObj.normLabel = normalizeLabel(eqLabel);
+              parsedRowObj.normContextualLabel = normalizeLabel(eqLabel);
+              parsedRowObj.bsSectionAbstract = 'EQUITY';
+              postLseEquityRows.push(parsedRowObj);
+            }
+          } else if (
+            stmtType === 'BS' &&
             ((nonSegAxis && nonSegAxis !== 'StatementClassOfStockAxis') ||
               /DisposalGroupIncludingDiscontinuedOperation/i.test(tag || '')) &&
             rowType === 'USD' &&
@@ -3768,7 +3813,7 @@ async function fetchSingle10KRStatements(cikUnpadded, accessionNumber, factsObj,
           const hasRemainingDimBsSection =
             remainingTrs.some((t) => /class=["']rh["']/i.test(t)) &&
             remainingTrs.some((t) =>
-              /Assets(?:Current|Noncurrent)Abstract|OtherAssetsAbstract|IntangibleAssetsAbstract|Liabilities(?:Current|Noncurrent)Abstract|RelatedPartyTransactionsByRelatedPartyAxis|VariableInterestEntities|ConsolidatedEntitiesAxis|LongTermDebt|AccountsReceivable|DisposalGroupIncludingDiscontinuedOperation|AssetsOfDisposalGroupIncludingDiscontinuedOperation|LiabilitiesOfDisposalGroupIncludingDiscontinuedOperation|TemporaryEquityCarryingAmount|RedeemableNoncontrollingInterest/i.test(
+              /Assets(?:Current|Noncurrent)Abstract|OtherAssetsAbstract|IntangibleAssetsAbstract|Liabilities(?:Current|Noncurrent)Abstract|StockholdersEquityAbstract|StatementClassOfStockAxis|StatementEquityComponentsAxis|CommonStockValue|PreferredStockValue|CommonStockIssuedEmployeeStockTrust|CommonStockSharesHeldInEmployeeTrust|RelatedPartyTransactionsByRelatedPartyAxis|VariableInterestEntities|ConsolidatedEntitiesAxis|LongTermDebt|AccountsReceivable|DisposalGroupIncludingDiscontinuedOperation|AssetsOfDisposalGroupIncludingDiscontinuedOperation|LiabilitiesOfDisposalGroupIncludingDiscontinuedOperation|TemporaryEquityCarryingAmount|RedeemableNoncontrollingInterest/i.test(
                 t
               )
             );
@@ -4118,6 +4163,7 @@ async function fetchSingle10KRStatements(cikUnpadded, accessionNumber, factsObj,
               for (const r of rows) delete r.rValuesByYear[yr];
               for (const pr of postLseDimRows) delete pr.rawNumbersByYear?.[yr];
               for (const pr of postLseMezzRows) delete pr.rawNumbersByYear?.[yr];
+              for (const pr of postLseEquityRows) delete pr.rawNumbersByYear?.[yr];
               for (const pr of postLseDebtRows) delete pr.rawNumbersByYear?.[yr];
               for (const pr of postLseExtraLiabRows) delete pr.rawNumbersByYear?.[yr];
             }
@@ -4670,6 +4716,190 @@ async function fetchSingle10KRStatements(cikUnpadded, accessionNumber, factsObj,
                 }
               }
               rows.splice(insertMezzIdx, 0, ...nonZeroMezz);
+            }
+          }
+        }
+      }
+
+      // BS 총부채·자본합계(LSE) 이후 클래스별 보통주/우선주·신탁주식 등 자본 구성항목 복원
+      if (stmtType === 'BS' && !hasSegmentBS && postLseEquityRows.length > 0) {
+        for (const pr of postLseEquityRows) {
+          for (const [yr, signedNum] of Object.entries(pr.rawNumbersByYear || {})) {
+            pr.rValuesByYear[yr] = Math.round(signedNum * verifiedDollarScale);
+          }
+          delete pr.rawNumbersByYear;
+        }
+        const nonZeroEqAdds = postLseEquityRows.filter((pr) =>
+          Object.values(pr.rValuesByYear || {}).some((v) => typeof v === 'number' && v !== 0)
+        );
+        if (nonZeroEqAdds.length > 0) {
+          let eqSubIdx = -1;
+          for (let i = rows.length - 1; i >= 0; i--) {
+            if (
+              !rows[i].dimKey &&
+              rows[i].isTotalRow &&
+              [
+                'StockholdersEquity',
+                'StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest',
+                'PartnersCapital',
+                'PartnersCapitalIncludingPortionAttributableToNoncontrollingInterest',
+              ].includes(rows[i].tag)
+            ) {
+              eqSubIdx = i;
+              break;
+            }
+          }
+          if (eqSubIdx !== -1) {
+            const liabBoundaryIdx = rows.findIndex(
+              (r) =>
+                !r.dimKey &&
+                r.isTotalRow &&
+                ['Liabilities', 'LiabilitiesIncludingDeferredIncomeTaxes'].includes(r.tag)
+            );
+            const nclBoundaryIdx = rows.findIndex(
+              (r) => !r.dimKey && r.isTotalRow && r.tag === 'LiabilitiesNoncurrent'
+            );
+            const clBoundaryIdx = rows.findIndex(
+              (r) => !r.dimKey && r.isTotalRow && r.tag === 'LiabilitiesCurrent'
+            );
+            const searchFrom = Math.max(liabBoundaryIdx, nclBoundaryIdx, clBoundaryIdx);
+            let eqStartIdx = eqSubIdx;
+            for (let i = searchFrom + 1; i < eqSubIdx; i++) {
+              if (rows[i].rowType !== 'USD' || rows[i].isTotalRow) continue;
+              if (isMezzanineOrTemporaryEquityRow(rows[i].tag, rows[i].contextualLabel)) continue;
+              eqStartIdx = i;
+              break;
+            }
+
+            const existingEqRows = rows.slice(eqStartIdx, eqSubIdx);
+            const dedupedCandidates = nonZeroEqAdds.filter((cand) => {
+              return !existingEqRows.some((er) => {
+                if (er.normLabel && cand.normLabel && er.normLabel === cand.normLabel) return true;
+                if (
+                  er.tag &&
+                  cand.tag &&
+                  er.tag === cand.tag &&
+                  cand.nonSegAxisName === 'StatementEquityComponentsAxis'
+                ) {
+                  let overlaps = 0;
+                  let allEq = true;
+                  for (const yr of colYears) {
+                    const ev = er.rValuesByYear?.[yr];
+                    const cv = cand.rValuesByYear?.[yr];
+                    if (typeof ev !== 'number' || typeof cv !== 'number') continue;
+                    overlaps++;
+                    if (Math.abs(ev - cv) > 2) {
+                      allEq = false;
+                      break;
+                    }
+                  }
+                  if (overlaps > 0 && allEq) return true;
+                }
+                return false;
+              });
+            });
+
+            if (dedupedCandidates.length > 0) {
+              const evalEqGroup = (grpRows) => {
+                let improved = 0;
+                let worsened = 0;
+                let okFinal = 0;
+                for (const yr of colYears) {
+                  const eqVal = rows[eqSubIdx].rValuesByYear?.[yr];
+                  if (typeof eqVal !== 'number') continue;
+                  const addVals = grpRows
+                    .map((gr) => gr.rValuesByYear?.[yr])
+                    .filter((v) => typeof v === 'number');
+                  if (addVals.length === 0) continue;
+                  const addSum = addVals.reduce((a, b) => a + b, 0);
+                  if (addSum === 0) continue;
+                  let baseSum = 0;
+                  let baseCount = 0;
+                  for (let i = eqStartIdx; i < eqSubIdx; i++) {
+                    const br = rows[i];
+                    if (
+                      br.rowType !== 'USD' ||
+                      br.isTotalRow ||
+                      br.dimAxis === 'ProductOrServiceAxis' ||
+                      isMezzanineOrTemporaryEquityRow(br.tag, br.contextualLabel)
+                    ) {
+                      continue;
+                    }
+                    const bv = br.rValuesByYear?.[yr];
+                    if (typeof bv === 'number') {
+                      baseSum += bv;
+                      baseCount++;
+                    }
+                  }
+                  if (baseCount === 0) continue;
+                  const tol = Math.max(3, Math.ceil((baseCount + addVals.length + 1) * 0.6));
+                  const errBefore = Math.abs(baseSum - eqVal);
+                  const errAfter = Math.abs(baseSum + addSum - eqVal);
+                  if (errBefore > 3 && errAfter <= tol) {
+                    improved++;
+                    okFinal++;
+                  } else if (errBefore <= 3 && errAfter > tol) {
+                    worsened++;
+                  }
+                }
+                return improved > 0 && okFinal > 0 && worsened === 0;
+              };
+
+              let matchedEqAdds = evalEqGroup(dedupedCandidates) ? dedupedCandidates : null;
+              if (!matchedEqAdds && dedupedCandidates.length > 1) {
+                const maxSz = Math.min(4, dedupedCandidates.length);
+                const searchSub = (sz, start, picked) => {
+                  if (picked.length === sz) {
+                    const comb = picked.map((idx) => dedupedCandidates[idx]);
+                    return evalEqGroup(comb) ? comb : null;
+                  }
+                  for (let i = start; i < dedupedCandidates.length; i++) {
+                    picked.push(i);
+                    const res = searchSub(sz, i + 1, picked);
+                    if (res) return res;
+                    picked.pop();
+                  }
+                  return null;
+                };
+                for (let sz = 1; sz <= maxSz; sz++) {
+                  matchedEqAdds = searchSub(sz, 0, []);
+                  if (matchedEqAdds) break;
+                }
+              }
+
+              if (matchedEqAdds) {
+                const classAdds = [];
+                const compAdds = [];
+                for (const er of matchedEqAdds) {
+                  if (er.nonSegAxis === 'StatementClassOfStockAxis') {
+                    er.dimKey =
+                      'CLASS_' +
+                      (er.nonSegMember || 'OTHER').toUpperCase().replace(/[^A-Z0-9]+/g, '_');
+                    er.isMainRow = false;
+                    classAdds.push(er);
+                  } else {
+                    er.nonSegAxis = '';
+                    er.nonSegAxisName = '';
+                    er.nonSegMember = '';
+                    er.dimKey = '';
+                    er.isMainRow = false;
+                    compAdds.push(er);
+                  }
+                }
+                if (compAdds.length > 0) {
+                  const aociIdx = rows.findIndex(
+                    (r, idx) =>
+                      idx >= eqStartIdx &&
+                      idx < eqSubIdx &&
+                      r.tag === 'AccumulatedOtherComprehensiveIncomeLossNetOfTax'
+                  );
+                  const compInsertPos = aociIdx !== -1 ? aociIdx : eqSubIdx;
+                  rows.splice(compInsertPos, 0, ...compAdds);
+                }
+                if (classAdds.length > 0) {
+                  rows.splice(eqStartIdx, 0, ...classAdds);
+                }
+              }
             }
           }
         }
@@ -8437,10 +8667,16 @@ export async function POST(request) {
       throw new Error('SEC 기업 목록 서버에 연결할 수 없습니다.');
     }
     const tickerData = await tickerRes.json();
-    const query = ticker.trim().toUpperCase();
+    const query = String(ticker).trim().toUpperCase();
+    const queryVariants = new Set([
+      query,
+      query.replace(/\./g, '-'),
+      query.replace(/\//g, '-'),
+    ]);
     const matched = Object.values(tickerData).find(
       (item) =>
-        item.ticker.toUpperCase() === query || item.title.toUpperCase() === query
+        queryVariants.has(item.ticker.toUpperCase()) ||
+        item.title.toUpperCase() === query
     );
 
     if (!matched) {
@@ -10413,7 +10649,12 @@ export async function POST(request) {
           item.tag,
           key
         );
-        if (item.exactKor && !/[a-zA-Z]{3,}/.test(item.exactKor)) {
+        const hasUntranslatedEng =
+          typeof item.exactKor === 'string' &&
+          (item.exactKor.match(/[a-zA-Z]{3,}/g) || []).some(
+            (w) => !/^(?:Class|SECT|SERP)$/i.test(w)
+          );
+        if (item.exactKor && !hasUntranslatedEng) {
           item.korName = item.exactKor;
         } else if (specialKor) {
           item.korName = specialKor;
